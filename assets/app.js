@@ -244,8 +244,39 @@
 
   /* ------------------------------ Utilidades ------------------------------ */
 
+  /* Estado de interfaz que no se persiste con el progreso. */
+  const ui = {
+    annotations: [],
+    annotationFilter: "all",
+    focusAnnotation: null,
+    editingId: null,
+    pendingRange: null,
+    pendingBlock: null,
+    commentRange: null,
+    commentBlock: null,
+    selectedColor: "yellow",
+    commentColor: "yellow",
+    storeMode: "indexeddb",
+    toolbarMode: "selection",
+    contextAnnotationId: null,
+    popoverMode: null,
+    popoverAnnotationId: null,
+    popoverAnchor: null,
+    popoverAnchorEl: null,
+    toolbarGuardUntil: 0,
+    selectionTimer: null,
+    annotDrawerOpen: false
+  };
+
+
   const $ = (selector, root = document) => root.querySelector(selector);
   const $$ = (selector, root = document) => Array.from(root.querySelectorAll(selector));
+
+  const closestEl = (target, selector) => {
+    const element = target instanceof Element ? target : (target && target.parentElement);
+    return element ? element.closest(selector) : null;
+  };
+
 
   const esc = (value = "") =>
     String(value).replace(/[&<>"']/g, (char) => ({
@@ -264,6 +295,31 @@
       .normalize("NFD")
       .replace(/[\u0300-\u036f]/g, "")
       .toLowerCase();
+
+  const normalizeSpace = (value = "") =>
+    String(value).replace(/\s+/g, " ").trim();
+
+  const cssEscape = (value = "") =>
+    window.CSS && typeof window.CSS.escape === "function"
+      ? window.CSS.escape(String(value))
+      : String(value).replace(/["\\]/g, "\\$&");
+
+  const hashText = (text = "") => {
+    let hash = 0;
+    for (let index = 0; index < text.length; index += 1) {
+      hash = ((hash << 5) - hash + text.charCodeAt(index)) | 0;
+    }
+    return Math.abs(hash).toString(36).slice(0, 7);
+  };
+
+  const HIGHLIGHT_COLORS = ["yellow", "green", "blue", "rose"];
+  const COLOR_LABELS = {
+    yellow: "amarillo",
+    green: "verde",
+    blue: "celeste",
+    rose: "rosa"
+  };
+
 
   const prefersReducedMotion = () =>
     window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -435,6 +491,11 @@
     return `${route.unit.id}/${route.subunit ? route.subunit.id : ""}/${route.tab || ""}`;
   }
 
+  function pageKey(route = currentRoute) {
+    if (!route || route.mode !== "unit" || !route.subunit) return null;
+    return `${route.unit.id}/${route.subunit.id}/${route.tab}`;
+  }
+
   function resolveRoute() {
     const parts = location.hash.replace(/^#\/?/, "").split("/").filter(Boolean);
     let unit = UNITS.find((item) => item.id === parts[0]);
@@ -474,6 +535,9 @@
       if (action.type === "scroll") {
         const target = document.getElementById(action.target);
         if (target) scrollToElement(target, 155);
+      }
+      if (action.type === "board") {
+        window.BoardMode?.toggle();
       }
     }, 0);
   }
@@ -1417,6 +1481,23 @@
     }
 
     const newKey = routeKey(route);
+
+    if (ui.annotDrawerOpen && previousKey && previousKey !== newKey) closeAnnotationDrawer();
+
+    if (route.mode === "unit") {
+      prepareAnnotationTargets();
+      loadPageAnnotations(pageKey(route));
+    } else {
+      ui.annotations = [];
+      updateAnnotationCount();
+    }
+
+    if (window.BoardMode) {
+      window.BoardMode.onPageRender(
+        route.mode === "unit" ? pageKey(route) : null,
+        route.mode === "unit" && route.tab === "teoria"
+      );
+    }
     if (preserveScroll) {
       requestAnimationFrame(() => window.scrollTo(0, previousScroll));
     } else if (previousKey && previousKey !== newKey) {
@@ -1767,6 +1848,967 @@
     }
   }
 
+  /* ------------------------------ Anotaciones ------------------------------ */
+
+  const ANNOT_TARGET_SELECTOR = [
+    "h1", "h2", "h3", "h4", "p", "li", "dt", "dd", "blockquote", "figcaption", "td", "th"
+  ].join(",");
+  const ANNOT_BLOCKED_SELECTOR = [
+    "mark.annot", "button", "a", "input", "textarea", "select", "pre", "code",
+    ".quiz-options", ".flashcard", ".concept-card", ".selection-toolbar",
+    ".comment-popover", ".annot-drawer", ".dialog", ".board-bar", ".board-settings"
+  ].join(",");
+
+  const isCoarsePointer = () => Boolean(
+    window.matchMedia && window.matchMedia("(pointer: coarse)").matches
+  );
+
+  function prepareAnnotationTargets() {
+    const view = document.getElementById("view");
+    const key = pageKey();
+    if (!view || !key) return;
+    let count = 0;
+    $$(ANNOT_TARGET_SELECTOR, view).forEach((candidate) => {
+      if (candidate.closest(ANNOT_BLOCKED_SELECTOR)) return;
+      if (candidate.hasAttribute("data-block-id")) return;
+      if (candidate.closest("[data-block-id]")) return;
+      if (candidate.querySelector("p, div, ul, ol, li, section, article, table, tr, td, th, blockquote, pre, h1, h2, h3, h4")) return;
+      const text = normalizeSpace(candidate.textContent);
+      if (text.length < 2) return;
+      const id = `auto:${key}:${count}:${hashText(text.slice(0, 90))}`;
+      count += 1;
+      candidate.setAttribute("data-block-id", id);
+    });
+  }
+
+  function annotationTargetForRange(range) {
+    const view = document.getElementById("view");
+    if (!range || !view || !view.contains(range.commonAncestorContainer)) return null;
+    const startEl = range.startContainer.nodeType === 3 ? range.startContainer.parentElement : range.startContainer;
+    const endEl = range.endContainer.nodeType === 3 ? range.endContainer.parentElement : range.endContainer;
+    if (!startEl || !endEl) return null;
+    const blocked = "mark.annot, .selection-toolbar, .comment-popover, .annot-drawer, .dialog, button, input, textarea, select, pre, code, .board-bar, .board-settings";
+    if (startEl.closest(blocked) || endEl.closest(blocked)) return null;
+    const startBlock = startEl.closest("[data-block-id]");
+    const endBlock = endEl.closest("[data-block-id]");
+    if (!startBlock || startBlock !== endBlock) return null;
+    if (!startBlock.contains(range.startContainer) || !startBlock.contains(range.endContainer)) return null;
+    return startBlock;
+  }
+
+  function ensureBlockId(block) {
+    if (!block) return null;
+    if (block.dataset.blockId) return block.dataset.blockId;
+    prepareAnnotationTargets();
+    if (block.dataset.blockId) return block.dataset.blockId;
+    const key = pageKey() || "sin-pagina";
+    const id = `auto:${key}:manual:${hashText(normalizeSpace(block.textContent))}`;
+    block.setAttribute("data-block-id", id);
+    return id;
+  }
+
+  async function loadPageAnnotations(key) {
+    if (!key || !window.AnnotationStore) return;
+    let items = [];
+    try {
+      items = await window.AnnotationStore.getAll(key);
+    } catch (error) {
+      items = [];
+    }
+    if (pageKey() !== key) return;
+    ui.annotations = items.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+    ui.storeMode = window.AnnotationStore.getMode();
+    applyAllAnnotations();
+    updateAnnotationCount();
+    if (ui.annotDrawerOpen) renderAnnotations();
+  }
+
+  function applyAllAnnotations() {
+    ui.annotations.forEach((annotation) => {
+      annotation._orphan = false;
+      const block = document.querySelector(`[data-block-id="${cssEscape(annotation.blockId)}"]`);
+      if (!block) {
+        annotation._orphan = true;
+        return;
+      }
+      const mark = applyAnnotation(annotation, block);
+      if (!mark) annotation._orphan = true;
+    });
+  }
+
+  function applyAnnotation(annotation, block) {
+    if (document.querySelector(`mark[data-annotation-id="${cssEscape(annotation.id)}"]`)) return true;
+    let range = rangeFromOffsets(block, annotation.start, annotation.end);
+    if (!range || normalizeSpace(range.toString()) !== normalizeSpace(annotation.quote)) {
+      const index = block.textContent.indexOf(annotation.quote);
+      if (index >= 0) range = rangeFromOffsets(block, index, index + annotation.quote.length);
+      else range = null;
+    }
+    if (!range) return null;
+    return wrapRange(block, range, annotation);
+  }
+
+  function wrapRange(block, range, annotation) {
+    const color = HIGHLIGHT_COLORS.includes(annotation.color) ? annotation.color : "yellow";
+    const mark = document.createElement("mark");
+    mark.className = `annot hl-${color}`;
+    if (annotation.note && annotation.note.trim()) mark.classList.add("has-note");
+    mark.dataset.annotationId = annotation.id;
+    mark.dataset.color = color;
+    mark.tabIndex = 0;
+    mark.title = annotation.note && annotation.note.trim() ? "Abrir comentario" : "Opciones del subrayado";
+    try {
+      mark.appendChild(range.extractContents());
+      range.insertNode(mark);
+    } catch (error) {
+      return null;
+    }
+    mark.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      openAnnotation(annotation.id, mark, event);
+    });
+    mark.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        event.stopPropagation();
+        openAnnotation(annotation.id, mark, event);
+      }
+    });
+    return mark;
+  }
+
+  function getOffsets(block, range) {
+    const pre = document.createRange();
+    pre.selectNodeContents(block);
+    pre.setEnd(range.startContainer, range.startOffset);
+    const start = pre.toString().length;
+    return { start, end: start + range.toString().length };
+  }
+
+  function rangeFromOffsets(block, start, end) {
+    if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return null;
+    const walker = document.createTreeWalker(block, NodeFilter.SHOW_TEXT);
+    let position = 0;
+    let startNode = null;
+    let startOffset = 0;
+    let endNode = null;
+    let endOffset = 0;
+    let node;
+    while ((node = walker.nextNode())) {
+      const length = node.textContent.length;
+      if (!startNode && start <= position + length) {
+        startNode = node;
+        startOffset = Math.max(0, start - position);
+      }
+      if (!endNode && end <= position + length) {
+        endNode = node;
+        endOffset = Math.max(0, end - position);
+        break;
+      }
+      position += length;
+    }
+    if (!startNode || !endNode) return null;
+    const range = document.createRange();
+    range.setStart(startNode, startOffset);
+    range.setEnd(endNode, endOffset);
+    return range;
+  }
+
+  function createAnnotation(range, block, note, color = ui.selectedColor) {
+    if (!range || !block) return null;
+    const quote = normalizeSpace(range.toString());
+    if (!quote) {
+      toast("No hay texto seleccionado.", "info");
+      return null;
+    }
+    ensureBlockId(block);
+    const offsets = getOffsets(block, range);
+    const id = (window.crypto && crypto.randomUUID && crypto.randomUUID()) || `a-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    const annotation = {
+      id,
+      pageKey: pageKey(),
+      subunitId: currentRoute && currentRoute.subunit ? currentRoute.subunit.id : null,
+      tab: currentRoute ? currentRoute.tab : null,
+      blockId: block.dataset.blockId,
+      start: offsets.start,
+      end: offsets.end,
+      quote,
+      note: note || "",
+      color: HIGHLIGHT_COLORS.includes(color) ? color : "yellow",
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString()
+    };
+    const mark = wrapRange(block, range, annotation);
+    if (!mark) {
+      toast("No se pudo marcar ese fragmento. Probá con una frase dentro del mismo bloque.", "info");
+      return null;
+    }
+    ui.annotations.unshift(annotation);
+    updateAnnotationCount();
+    if (window.AnnotationStore) {
+      window.AnnotationStore.put(annotation).then(() => {
+        ui.storeMode = window.AnnotationStore.getMode();
+      });
+    }
+    return annotation;
+  }
+
+  function annotationById(id) {
+    return ui.annotations.find((item) => item.id === id) || null;
+  }
+
+  function annotationColor(annotation) {
+    return HIGHLIGHT_COLORS.includes(annotation.color) ? annotation.color : "yellow";
+  }
+
+  function persistAnnotation(annotation) {
+    annotation.updatedAt = new Date().toISOString();
+    if (!window.AnnotationStore) return;
+    window.AnnotationStore.put(annotation).then(() => {
+      ui.storeMode = window.AnnotationStore.getMode();
+    });
+  }
+
+  function updateAnnotationMarks(annotation) {
+    const color = annotationColor(annotation);
+    document.querySelectorAll(`mark[data-annotation-id="${cssEscape(annotation.id)}"]`).forEach((mark) => {
+      HIGHLIGHT_COLORS.forEach((item) => mark.classList.toggle(`hl-${item}`, item === color));
+      mark.classList.toggle("has-note", Boolean(annotation.note && annotation.note.trim()));
+      mark.dataset.color = color;
+      mark.title = annotation.note && annotation.note.trim() ? "Abrir comentario" : "Opciones del subrayado";
+    });
+  }
+
+  function openAnnotation(id, mark, event) {
+    const annotation = annotationById(id);
+    if (!annotation) return;
+    if (annotation.note && annotation.note.trim()) showAnnotationPopover(annotation, mark, event);
+    else openAnnotationToolbar(annotation, mark, event);
+  }
+
+  function goToAnnotation(id) {
+    closeAnnotationDrawer();
+    window.setTimeout(() => {
+      const mark = document.querySelector(`mark[data-annotation-id="${cssEscape(id)}"]`);
+      if (!mark) {
+        toast("No se encontró el fragmento en el texto.", "info");
+        return;
+      }
+      mark.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "center" });
+      mark.classList.remove("flash");
+      void mark.offsetWidth;
+      mark.classList.add("flash");
+      window.setTimeout(() => mark.classList.remove("flash"), 1900);
+    }, 250);
+  }
+
+  function deleteAnnotation(id) {
+    const annotation = annotationById(id);
+    if (!annotation) return;
+    if (!window.confirm("¿Eliminar esta anotación?")) return;
+    document.querySelectorAll(`mark[data-annotation-id="${cssEscape(id)}"]`).forEach((mark) => {
+      const parent = mark.parentNode;
+      while (mark.firstChild) parent.insertBefore(mark.firstChild, mark);
+      parent.removeChild(mark);
+      parent.normalize();
+    });
+    ui.annotations = ui.annotations.filter((item) => item.id !== id);
+    ui.focusAnnotation = null;
+    ui.editingId = null;
+    closePopover();
+    hideToolbar();
+    if (window.AnnotationStore) {
+      window.AnnotationStore.remove(id).then(() => {
+        ui.storeMode = window.AnnotationStore.getMode();
+      });
+    }
+    updateAnnotationCount();
+    if (ui.annotDrawerOpen) renderAnnotations();
+    toast("Anotación eliminada.", "info");
+  }
+
+  /* ------------------------------ Selección ------------------------------ */
+
+  function selectionTouchesMark(range) {
+    const startEl = range.startContainer.nodeType === 3 ? range.startContainer.parentElement : range.startContainer;
+    const endEl = range.endContainer.nodeType === 3 ? range.endContainer.parentElement : range.endContainer;
+    if ((startEl && startEl.closest("mark.annot")) || (endEl && endEl.closest("mark.annot"))) return true;
+    return Boolean(range.cloneContents().querySelector("mark.annot"));
+  }
+
+  function selectionRect(range) {
+    const rects = [...range.getClientRects()].filter((rect) => rect.width > 0 || rect.height > 0);
+    return rects.length ? rects[rects.length - 1] : range.getBoundingClientRect();
+  }
+
+  function markAnchorRect(mark, event) {
+    if (!mark) return null;
+    const rects = [...mark.getClientRects()].filter((rect) => rect.width > 0 || rect.height > 0);
+    if (!rects.length) return mark.getBoundingClientRect();
+    if (event && Number.isFinite(event.clientY) && Number.isFinite(event.clientX)) {
+      const near = rects.filter((rect) => event.clientY >= rect.top - 6 && event.clientY <= rect.bottom + 6);
+      if (near.length) {
+        return near.find((rect) => event.clientX >= rect.left && event.clientX <= rect.right) || near[0];
+      }
+    }
+    return rects[0];
+  }
+
+  function colorSwatchesHTML(activeColor, attribute = "data-annot-color") {
+    return HIGHLIGHT_COLORS.map((color) => `
+      <button class="swatch swatch-${color} ${color === activeColor ? "active" : ""}" ${attribute}="${color}" type="button" aria-label="${COLOR_LABELS[color]}" aria-pressed="${color === activeColor}" title="${COLOR_LABELS[color]}"></button>
+    `).join("");
+  }
+
+  function renderToolbar() {
+    const toolbar = document.getElementById("selectionToolbar");
+    if (!toolbar) return;
+    const annotationMode = ui.toolbarMode === "annotation";
+    const annotation = annotationMode ? annotationById(ui.contextAnnotationId) : null;
+    const activeColor = annotation ? annotationColor(annotation) : ui.selectedColor;
+    toolbar.setAttribute("aria-label", annotationMode ? "Acciones del subrayado" : "Acciones sobre la selección");
+    toolbar.innerHTML = `
+      <div class="selection-colors" role="group" aria-label="Color del subrayado">
+        ${colorSwatchesHTML(activeColor)}
+      </div>
+      <span class="sep"></span>
+      ${annotationMode ? `
+        <button data-tool-action="comment-existing" type="button">Comentar</button>
+        <span class="sep"></span>
+        <button class="danger" data-tool-action="delete-existing" type="button">Eliminar</button>
+      ` : `
+        <button data-tool-action="highlight" type="button">Subrayar</button>
+        <span class="sep"></span>
+        <button data-tool-action="comment" type="button">Comentar</button>
+      `}
+    `;
+  }
+
+  function showToolbar(rect) {
+    const toolbar = document.getElementById("selectionToolbar");
+    if (!toolbar) return;
+    renderToolbar();
+    const mobile = isCoarsePointer() || window.innerWidth <= 820;
+    toolbar.classList.toggle("mobile", mobile);
+    toolbar.classList.add("show");
+    toolbar.style.right = "";
+    toolbar.style.bottom = "";
+    if (!rect) {
+      toolbar.style.left = "";
+      toolbar.style.top = "";
+      return;
+    }
+    if (mobile) {
+      toolbar.style.left = "10px";
+      toolbar.style.right = "10px";
+      toolbar.style.top = "auto";
+      toolbar.style.bottom = "12px";
+      return;
+    }
+    const width = toolbar.offsetWidth || 290;
+    let left = rect.left + rect.width / 2 - width / 2;
+    left = Math.max(12, Math.min(window.innerWidth - width - 12, left));
+    let top = rect.top - 52;
+    if (top < 12) top = rect.bottom + 10;
+    toolbar.style.left = `${left}px`;
+    toolbar.style.top = `${top}px`;
+  }
+
+  function openAnnotationToolbar(annotation, mark, event) {
+    if (!annotation) return;
+    closePopover();
+    hideToolbar();
+    ui.toolbarMode = "annotation";
+    ui.contextAnnotationId = annotation.id;
+    showToolbar(markAnchorRect(mark, event));
+    ui.toolbarGuardUntil = Date.now() + 450;
+  }
+
+  function hideToolbar() {
+    const toolbar = document.getElementById("selectionToolbar");
+    if (toolbar) toolbar.classList.remove("show");
+    ui.pendingRange = null;
+    ui.pendingBlock = null;
+    ui.toolbarMode = "selection";
+    ui.contextAnnotationId = null;
+  }
+
+  function updateColorSelection(activeColor = ui.selectedColor) {
+    const toolbar = document.getElementById("selectionToolbar");
+    if (!toolbar) return;
+    $$("[data-annot-color]", toolbar).forEach((button) => {
+      const active = button.dataset.annotColor === activeColor;
+      button.classList.toggle("active", active);
+      button.setAttribute("aria-pressed", String(active));
+    });
+  }
+
+  function checkSelection() {
+    if (document.body.classList.contains("search-open")) return;
+    if (!currentRoute || currentRoute.mode !== "unit") return;
+    if (ui.annotDrawerOpen || document.getElementById("commentPopover")?.classList.contains("show")) return;
+    const guarded = Date.now() < ui.toolbarGuardUntil;
+    const selection = window.getSelection();
+    if (!selection || selection.isCollapsed || !selection.rangeCount) {
+      if (!guarded && ui.toolbarMode !== "annotation") hideToolbar();
+      return;
+    }
+    const range = selection.getRangeAt(0);
+    const text = normalizeSpace(selection.toString());
+    if (text.length < 2) {
+      hideToolbar();
+      return;
+    }
+    if (selectionTouchesMark(range)) {
+      hideToolbar();
+      return;
+    }
+    const block = annotationTargetForRange(range);
+    if (!block) {
+      hideToolbar();
+      return;
+    }
+    const active = document.activeElement;
+    if (active && (active.tagName === "TEXTAREA" || active.tagName === "INPUT" || active.isContentEditable)) return;
+    ui.toolbarMode = "selection";
+    ui.pendingRange = range.cloneRange();
+    ui.pendingBlock = block;
+    showToolbar(selectionRect(range));
+  }
+
+  function scheduleSelectionCheck(delay = 280) {
+    window.clearTimeout(ui.selectionTimer);
+    ui.selectionTimer = window.setTimeout(checkSelection, delay);
+  }
+
+  /* ------------------------------ Popover de comentarios ------------------------------ */
+
+  function viewportBottomOffset() {
+    const viewport = window.visualViewport;
+    if (!viewport) return 12;
+    const hidden = Math.max(0, window.innerHeight - (viewport.height + viewport.offsetTop));
+    return Math.round(hidden + 12);
+  }
+
+  function currentPopoverAnchorRect() {
+    const anchor = ui.popoverAnchorEl;
+    if (anchor && anchor.isConnected) {
+      const rects = [...anchor.getClientRects()].filter((rect) => rect.width > 0 || rect.height > 0);
+      if (rects.length) return rects[0];
+      return anchor.getBoundingClientRect();
+    }
+    if (ui.commentRange) {
+      try {
+        const rect = ui.commentRange.getBoundingClientRect();
+        if (rect && (rect.width || rect.height)) return rect;
+      } catch (error) {
+        /* La selección pudo quedar inválida. */
+      }
+    }
+    return ui.popoverAnchor;
+  }
+
+  function placePopover(rect) {
+    const popover = document.getElementById("commentPopover");
+    if (!popover) return;
+    const mobile = isCoarsePointer() || window.innerWidth <= 700;
+    popover.classList.toggle("mobile", mobile);
+    popover.classList.add("show");
+    if (mobile) {
+      popover.style.left = "10px";
+      popover.style.right = "10px";
+      popover.style.top = "auto";
+      popover.style.bottom = `${viewportBottomOffset()}px`;
+      return;
+    }
+    popover.style.right = "";
+    popover.style.bottom = "";
+    const width = popover.offsetWidth || 360;
+    const height = popover.offsetHeight || 220;
+    let left = rect ? rect.left + rect.width / 2 - width / 2 : (window.innerWidth - width) / 2;
+    left = Math.max(12, Math.min(window.innerWidth - width - 12, left));
+    let top = rect ? rect.bottom + 12 : (window.innerHeight - height) / 2;
+    if (rect && top + height > window.innerHeight - 12) top = rect.top - height - 12;
+    top = Math.max(12, Math.min(window.innerHeight - height - 12, top));
+    popover.style.left = `${left}px`;
+    popover.style.top = `${top}px`;
+  }
+
+  function positionPopover(rect, anchorEl = null) {
+    ui.popoverAnchor = rect || null;
+    ui.popoverAnchorEl = anchorEl || null;
+    placePopover(rect);
+  }
+
+  function refreshPopoverPosition() {
+    const popover = document.getElementById("commentPopover");
+    if (!popover || !popover.classList.contains("show")) return;
+    placePopover(currentPopoverAnchorRect());
+  }
+
+  function quoteText(text, length = 150) {
+    const value = normalizeSpace(text);
+    return `“${value.length > length ? `${value.slice(0, length).trimEnd()}…` : value}”`;
+  }
+
+  function renderCommentComposer({ label, quote, note, saveLabel }) {
+    const popover = document.getElementById("commentPopover");
+    const body = document.getElementById("popBody");
+    if (!popover || !body) return;
+    popover.setAttribute("aria-label", label);
+    body.innerHTML = `
+      <div class="pop-label">${esc(label)}</div>
+      <div class="pop-quote">${esc(quoteText(quote))}</div>
+      <textarea class="pop-textarea" id="popTextarea" placeholder="Escribí qué querés recordar de este fragmento…" aria-label="Comentario"></textarea>
+      <div class="pop-actions">
+        <button class="pop-btn" data-pop-action="cancel" type="button">Cancelar</button>
+        <button class="pop-btn primary" data-pop-action="save" type="button">${esc(saveLabel)}</button>
+      </div>
+    `;
+    const textarea = document.getElementById("popTextarea");
+    if (textarea) textarea.value = note || "";
+  }
+
+  function renderAnnotationView(annotation) {
+    const popover = document.getElementById("commentPopover");
+    const body = document.getElementById("popBody");
+    if (!popover || !body) return;
+    popover.setAttribute("aria-label", "Comentario");
+    body.innerHTML = `
+      <div class="pop-head">
+        <div class="pop-label">Tu comentario</div>
+        <button class="pop-close" data-pop-action="close" type="button" aria-label="Cerrar comentario">×</button>
+      </div>
+      <div class="pop-quote">${esc(quoteText(annotation.quote))}</div>
+      <p class="pop-note">${esc(annotation.note)}</p>
+      <div class="pop-color-row">
+        <span>Color</span>
+        ${HIGHLIGHT_COLORS.map((item) => `
+          <button class="annot-color swatch-${item} ${annotationColor(annotation) === item ? "active" : ""}" data-pop-color="${item}" type="button" aria-label="Cambiar a ${COLOR_LABELS[item]}" aria-pressed="${annotationColor(annotation) === item}" title="${COLOR_LABELS[item]}"></button>
+        `).join("")}
+      </div>
+      <div class="pop-actions pop-actions-between">
+        <button class="text-btn danger" data-pop-action="delete" type="button">Eliminar</button>
+        <button class="pop-btn primary" data-pop-action="edit" type="button">Editar comentario</button>
+      </div>
+    `;
+  }
+
+  function focusPopoverTextarea() {
+    window.setTimeout(() => {
+      const textarea = document.getElementById("popTextarea");
+      if (!textarea) return;
+      textarea.focus({ preventScroll: true });
+      textarea.setSelectionRange(textarea.value.length, textarea.value.length);
+    }, 40);
+  }
+
+  function focusPopoverDialog() {
+    window.setTimeout(() => {
+      const body = document.getElementById("popBody");
+      const close = body ? $("[data-pop-action='close']", body) : null;
+      if (close) close.focus({ preventScroll: true });
+      else document.getElementById("commentPopover")?.focus({ preventScroll: true });
+    }, 30);
+  }
+
+  function openNewComment(range, block) {
+    if (!range || !block) return;
+    hideToolbar();
+    ui.popoverMode = "new";
+    ui.popoverAnnotationId = null;
+    ui.commentRange = range.cloneRange();
+    ui.commentBlock = block;
+    ui.commentColor = ui.selectedColor;
+    renderCommentComposer({
+      label: "Nuevo comentario",
+      quote: range.toString(),
+      note: "",
+      saveLabel: "Guardar comentario"
+    });
+    positionPopover(range.getBoundingClientRect());
+    focusPopoverTextarea();
+  }
+
+  function showAnnotationPopover(annotation, mark, event) {
+    if (!annotation) return;
+    hideToolbar();
+    ui.popoverMode = "view";
+    ui.popoverAnnotationId = annotation.id;
+    ui.commentRange = null;
+    ui.commentBlock = null;
+    renderAnnotationView(annotation);
+    positionPopover(markAnchorRect(mark, event), mark || null);
+    if (!event || event.type === "keydown") focusPopoverDialog();
+  }
+
+  function openNoteComposer(annotation, mark, event) {
+    if (!annotation) return;
+    hideToolbar();
+    ui.popoverMode = "note";
+    ui.popoverAnnotationId = annotation.id;
+    ui.commentRange = null;
+    ui.commentBlock = null;
+    renderCommentComposer({
+      label: "Comentar el subrayado",
+      quote: annotation.quote,
+      note: annotation.note || "",
+      saveLabel: "Guardar comentario"
+    });
+    positionPopover(markAnchorRect(mark, event), mark || null);
+    focusPopoverTextarea();
+  }
+
+  function startEditingAnnotation() {
+    const annotation = annotationById(ui.popoverAnnotationId);
+    if (!annotation) return;
+    ui.popoverMode = "edit";
+    renderCommentComposer({
+      label: "Editar comentario",
+      quote: annotation.quote,
+      note: annotation.note || "",
+      saveLabel: "Guardar cambios"
+    });
+    refreshPopoverPosition();
+    focusPopoverTextarea();
+  }
+
+  function closePopover(restoreFocus = false) {
+    const popover = document.getElementById("commentPopover");
+    if (!popover) return;
+    const anchor = ui.popoverAnchorEl;
+    popover.classList.remove("show", "mobile");
+    popover.style.left = "";
+    popover.style.top = "";
+    popover.style.right = "";
+    popover.style.bottom = "";
+    const body = document.getElementById("popBody");
+    if (body) body.innerHTML = "";
+    ui.popoverMode = null;
+    ui.popoverAnnotationId = null;
+    ui.popoverAnchor = null;
+    ui.popoverAnchorEl = null;
+    ui.commentRange = null;
+    ui.commentBlock = null;
+    if (restoreFocus && anchor && anchor.isConnected) anchor.focus({ preventScroll: true });
+  }
+
+  function savePopoverNote() {
+    const textarea = document.getElementById("popTextarea");
+    const note = textarea ? textarea.value.trim() : "";
+    if (ui.popoverMode === "new") {
+      if (!note) {
+        textarea?.focus();
+        return;
+      }
+      if (!ui.commentRange || !ui.commentBlock) return;
+      createAnnotation(ui.commentRange, ui.commentBlock, note, ui.commentColor);
+      closePopover();
+      window.getSelection()?.removeAllRanges();
+      toast("Comentario guardado.", "ok");
+      return;
+    }
+    const annotation = annotationById(ui.popoverAnnotationId);
+    if (!annotation) return;
+    if (!note && ui.popoverMode !== "edit") {
+      textarea?.focus();
+      return;
+    }
+    annotation.note = note;
+    updateAnnotationMarks(annotation);
+    persistAnnotation(annotation);
+    closePopover();
+    toast(note ? "Comentario guardado." : "Comentario quitado; queda el subrayado.", "ok");
+  }
+
+  function returnToAnnotationView(event) {
+    const annotation = annotationById(ui.popoverAnnotationId);
+    if (!annotation || !annotation.note || !annotation.note.trim()) {
+      closePopover();
+      return;
+    }
+    ui.popoverMode = "view";
+    renderAnnotationView(annotation);
+    refreshPopoverPosition();
+    if (event && event.detail === 0) focusPopoverDialog();
+  }
+
+  function handlePopoverClick(event) {
+    const colorButton = closestEl(event.target, "[data-pop-color]");
+    if (colorButton) {
+      const annotation = annotationById(ui.popoverAnnotationId);
+      if (!annotation) return;
+      annotation.color = colorButton.dataset.popColor;
+      updateAnnotationMarks(annotation);
+      persistAnnotation(annotation);
+      if (ui.popoverMode === "view") {
+        renderAnnotationView(annotation);
+        refreshPopoverPosition();
+      }
+      return;
+    }
+    const actionEl = closestEl(event.target, "[data-pop-action]");
+    if (!actionEl) return;
+    const action = actionEl.dataset.popAction;
+    if (action === "save") {
+      savePopoverNote();
+      return;
+    }
+    if (action === "edit") {
+      startEditingAnnotation();
+      return;
+    }
+    if (action === "cancel") {
+      if (ui.popoverMode === "edit") returnToAnnotationView(event);
+      else closePopover();
+      return;
+    }
+    if (action === "delete") {
+      if (ui.popoverAnnotationId) deleteAnnotation(ui.popoverAnnotationId);
+      return;
+    }
+    if (action === "close") closePopover(true);
+  }
+
+  /* ------------------------------ Panel de anotaciones ------------------------------ */
+
+  function updateAnnotationCount() {
+    const count = String(ui.annotations.length);
+    const badge = document.getElementById("annotCount");
+    const focusBadge = document.getElementById("annotCountFocus");
+    if (badge) badge.textContent = count;
+    if (focusBadge) focusBadge.textContent = count;
+  }
+
+  function storeStatus(long = false) {
+    if (ui.storeMode === "indexeddb") {
+      return long ? "Tus anotaciones se guardan en este dispositivo (IndexedDB)." : "guardado local";
+    }
+    if (ui.storeMode === "localstorage") {
+      return long ? "Tus anotaciones se guardan en este navegador (localStorage)." : "guardado en el navegador";
+    }
+    return long ? "Solo en esta sesión: el navegador no permitió guardar las anotaciones." : "solo en esta sesión";
+  }
+
+  function formatAnnotationDate(value) {
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) return "Ahora";
+    return date.toLocaleString("es-AR", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" });
+  }
+
+  function renderAnnotations() {
+    const head = document.getElementById("annotDrawerHead");
+    const body = document.getElementById("annotDrawerBody");
+    const foot = document.getElementById("annotDrawerFoot");
+    if (!head || !body || !foot) return;
+
+    const comments = ui.annotations.filter((item) => item.note && item.note.trim());
+    const highlights = ui.annotations.filter((item) => !item.note || !item.note.trim());
+    let list = ui.annotations;
+    if (ui.annotationFilter === "comments") list = comments;
+    if (ui.annotationFilter === "highlights") list = highlights;
+
+    const tabLabel = currentRoute ? (TABS.find((tab) => tab.id === currentRoute.tab)?.label || "Lectura") : "Lectura";
+    const subunitLabel = currentRoute && currentRoute.subunit ? `${currentRoute.subunit.code} · ${currentRoute.subunit.title}` : "Aula";
+    head.innerHTML = `
+      <div class="annot-drawer__eyebrow">Tus marcas</div>
+      <h2>Anotaciones</h2>
+      <p class="annot-drawer__sub">${ui.annotations.length} en esta página · ${esc(subunitLabel)} · ${esc(tabLabel)}<br>${storeStatus()}</p>
+      <button class="annot-drawer__close" data-annot-action="close" type="button" aria-label="Cerrar panel">${icon("close")}</button>
+    `;
+
+    const items = list.map((annotation) => {
+      const editing = ui.editingId === annotation.id;
+      const selected = ui.focusAnnotation === annotation.id;
+      return `
+        <article class="annot-item ${selected ? "is-selected" : ""}" data-annot-id="${annotation.id}">
+          <div class="annot-quote"><span class="dot ${annotationColor(annotation)}"></span><span>${esc(quoteText(annotation.quote, 170))}</span></div>
+          ${annotation._orphan ? '<span class="orphan-badge">Fragmento no encontrado</span>' : ""}
+          ${editing
+            ? `<textarea class="annot-edit" data-edit-input="${annotation.id}">${esc(annotation.note)}</textarea>
+               <div class="annot-actions"><button class="text-btn" data-annot-action="save-edit" data-id="${annotation.id}" type="button">Guardar</button><button class="text-btn" data-annot-action="cancel-edit" data-id="${annotation.id}" type="button">Cancelar</button></div>`
+            : `${annotation.note ? `<p class="annot-note">${esc(annotation.note)}</p>` : `<p class="annot-empty">Subrayado sin comentario</p>`}
+               <div class="annot-meta">${formatAnnotationDate(annotation.createdAt)}</div>
+               <div class="annot-actions">
+                 <button class="text-btn" data-annot-action="go" data-id="${annotation.id}" type="button">Ir al fragmento</button>
+                 <button class="text-btn" data-annot-action="edit" data-id="${annotation.id}" type="button">Editar</button>
+                 <button class="text-btn danger" data-annot-action="delete" data-id="${annotation.id}" type="button">Eliminar</button>
+               </div>`}
+        </article>
+      `;
+    }).join("");
+
+    body.innerHTML = `
+      <div class="annot-filter-row">
+        <button class="annot-filter ${ui.annotationFilter === "all" ? "is-active" : ""}" data-annot-filter="all" type="button">Todas (${ui.annotations.length})</button>
+        <button class="annot-filter ${ui.annotationFilter === "comments" ? "is-active" : ""}" data-annot-filter="comments" type="button">Con comentario (${comments.length})</button>
+        <button class="annot-filter ${ui.annotationFilter === "highlights" ? "is-active" : ""}" data-annot-filter="highlights" type="button">Subrayados (${highlights.length})</button>
+      </div>
+      <div class="annot-list">
+        ${items || `<div class="empty-annot">No hay anotaciones en este filtro.<br>Seleccioná un fragmento de la lectura y elegí “Subrayar” o “Comentar”.</div>`}
+      </div>
+      <div class="annot-store-note">${storeStatus(true)}</div>
+    `;
+
+    foot.innerHTML = `
+      <div><span class="mini-label">Para crear una</span><p>Cerrá este panel, seleccioná una frase y elegí “Subrayar” o “Comentar”.</p></div>
+      <button class="text-btn" data-annot-action="close" type="button">Volver a la lectura →</button>
+    `;
+
+    if (ui.focusAnnotation) {
+      const selected = body.querySelector(`[data-annot-id="${cssEscape(ui.focusAnnotation)}"]`);
+      if (selected) selected.scrollIntoView({ block: "nearest" });
+    }
+    if (ui.editingId) {
+      const input = body.querySelector(`[data-edit-input="${cssEscape(ui.editingId)}"]`);
+      if (input) window.setTimeout(() => input.focus(), 30);
+    }
+  }
+
+  function openAnnotationDrawer() {
+    const drawer = document.getElementById("annotDrawer");
+    const scrim = document.getElementById("annotScrim");
+    if (!drawer) return;
+    if (document.body.classList.contains("board-mode") && window.BoardMode) window.BoardMode.exit({ silent: true });
+    ui.annotDrawerOpen = true;
+    ui.focusAnnotation = null;
+    hideToolbar();
+    closePopover();
+    renderAnnotations();
+    drawer.classList.add("is-open");
+    drawer.setAttribute("aria-hidden", "false");
+    if (scrim) {
+      scrim.hidden = false;
+      requestAnimationFrame(() => scrim.classList.add("is-open"));
+    }
+    document.body.classList.add("annotations-open");
+    const button = document.getElementById("annotationsBtn");
+    if (button) button.setAttribute("aria-expanded", "true");
+    window.setTimeout(() => drawer.querySelector(".annot-drawer__close")?.focus({ preventScroll: true }), 60);
+  }
+
+  function closeAnnotationDrawer() {
+    const drawer = document.getElementById("annotDrawer");
+    const scrim = document.getElementById("annotScrim");
+    if (!drawer) return;
+    ui.annotDrawerOpen = false;
+    ui.editingId = null;
+    drawer.classList.remove("is-open");
+    drawer.setAttribute("aria-hidden", "true");
+    if (scrim) {
+      scrim.classList.remove("is-open");
+      window.setTimeout(() => {
+        if (!ui.annotDrawerOpen) scrim.hidden = true;
+      }, 220);
+    }
+    document.body.classList.remove("annotations-open");
+    const button = document.getElementById("annotationsBtn");
+    if (button) button.setAttribute("aria-expanded", "false");
+  }
+
+  function toggleAnnotDrawer() {
+    if (ui.annotDrawerOpen) closeAnnotationDrawer();
+    else openAnnotationDrawer();
+  }
+
+  /* ------------------------------ Pantalla completa ------------------------------ */
+
+  function fullscreenElement() {
+    return document.fullscreenElement || document.webkitFullscreenElement || document.msFullscreenElement || null;
+  }
+
+  function syncFullscreenUI() {
+    const active = Boolean(fullscreenElement());
+    document.body.classList.toggle("is-fullscreen", active);
+    $$('[data-action="toggle-fullscreen"]').forEach((button) => {
+      button.setAttribute("aria-pressed", active ? "true" : "false");
+      button.setAttribute("aria-label", active ? "Salir de pantalla completa" : "Pantalla completa");
+      button.title = active ? "Salir de pantalla completa" : "Pantalla completa";
+    });
+    const label = $(".fullscreen-btn-label");
+    if (label) label.textContent = active ? "Salir de pantalla completa" : "Pantalla completa";
+    const focusLabel = $('#focusBar [data-action="toggle-fullscreen"] .focus-label');
+    if (focusLabel) focusLabel.textContent = active ? "Salir pantalla" : "Pantalla completa";
+  }
+
+  function toggleFullscreen() {
+    const root = document.documentElement;
+    const exit = document.exitFullscreen || document.webkitExitFullscreen || document.msExitFullscreen;
+    if (fullscreenElement()) {
+      if (!exit) return;
+      try {
+        const result = exit.call(document);
+        if (result && typeof result.catch === "function") result.catch(() => {});
+      } catch (error) {
+        /* El navegador ya salió. */
+      }
+      return;
+    }
+    const request = root.requestFullscreen || root.webkitRequestFullscreen || root.msRequestFullscreen;
+    if (!request) {
+      toast("Este navegador no permite el modo pantalla completa.", "info");
+      return;
+    }
+    try {
+      const result = request.call(root);
+      if (result && typeof result.catch === "function") {
+        result.catch(() => toast("No se pudo activar la pantalla completa.", "info"));
+      }
+    } catch (error) {
+      toast("No se pudo activar la pantalla completa.", "info");
+    }
+  }
+
+  function initFullscreen() {
+    ["fullscreenchange", "webkitfullscreenchange", "msfullscreenchange"].forEach((eventName) => {
+      document.addEventListener(eventName, syncFullscreenUI);
+    });
+    syncFullscreenUI();
+  }
+
+  /* ------------------------------ Concentración y pizarrón ------------------------------ */
+
+  function toggleFocusMode(force) {
+    const willActivate = typeof force === "boolean" ? force : !document.body.classList.contains("focus-mode");
+    document.body.classList.toggle("focus-mode", willActivate);
+    const button = document.getElementById("focusBtn");
+    if (button) button.setAttribute("aria-pressed", willActivate ? "true" : "false");
+    if (willActivate) {
+      hideToolbar();
+      closePopover();
+      toast("Modo concentración activado: solo queda la lectura.", "ok");
+    } else {
+      toast("Modo concentración desactivado.", "info");
+    }
+  }
+
+  function toggleBoardMode() {
+    if (!window.BoardMode) return;
+    if (!currentRoute || currentRoute.mode !== "unit") {
+      toast("Abrí una subunidad para usar el pizarrón.", "info");
+      return;
+    }
+    if (currentRoute.tab !== "teoria") {
+      navigate(`#/${currentRoute.unit.id}/${currentRoute.subunit.id}/teoria`, { type: "board" });
+      return;
+    }
+    closeAnnotationDrawer();
+    closePopover();
+    hideToolbar();
+    window.BoardMode.toggle();
+  }
+
+  function initHighlightColor() {
+    try {
+      const saved = localStorage.getItem("tf-highlight-color");
+      if (HIGHLIGHT_COLORS.includes(saved)) ui.selectedColor = saved;
+    } catch (error) {
+      /* Sin preferencia guardada. */
+    }
+    updateColorSelection();
+  }
+
   /* ------------------------------ Acciones ------------------------------ */
 
   function toggleDone(subunitId, tabId) {
@@ -1792,6 +2834,26 @@
         save();
         applyTheme();
         toast(state.theme === "dark" ? "Modo oscuro activado" : "Modo claro activado", "info");
+        break;
+      }
+      case "toggle-focus": {
+        toggleFocusMode();
+        break;
+      }
+      case "toggle-fullscreen": {
+        toggleFullscreen();
+        break;
+      }
+      case "open-annotations": {
+        toggleAnnotDrawer();
+        break;
+      }
+      case "close-annotations": {
+        closeAnnotationDrawer();
+        break;
+      }
+      case "toggle-board": {
+        toggleBoardMode();
         break;
       }
       case "dismiss-banner": {
@@ -2057,6 +3119,181 @@
       }
     });
 
+    const annotDrawer = document.getElementById("annotDrawer");
+    const annotDrawerBody = document.getElementById("annotDrawerBody");
+    annotDrawer?.addEventListener("click", (event) => {
+      if (closestEl(event.target, "[data-annot-action='close']")) closeAnnotationDrawer();
+    });
+    annotDrawerBody?.addEventListener("click", (event) => {
+      const filter = closestEl(event.target, "[data-annot-filter]");
+      if (filter) {
+        ui.annotationFilter = filter.dataset.annotFilter;
+        renderAnnotations();
+        return;
+      }
+      const actionEl = closestEl(event.target, "[data-annot-action]");
+      if (!actionEl) return;
+      const action = actionEl.dataset.annotAction;
+      const id = actionEl.dataset.id;
+      if (action === "go") {
+        goToAnnotation(id);
+        return;
+      }
+      if (action === "edit") {
+        ui.editingId = id;
+        ui.focusAnnotation = id;
+        renderAnnotations();
+        return;
+      }
+      if (action === "cancel-edit") {
+        ui.editingId = null;
+        renderAnnotations();
+        return;
+      }
+      if (action === "delete") {
+        deleteAnnotation(id);
+        return;
+      }
+      if (action === "save-edit") {
+        const input = annotDrawerBody.querySelector(`[data-edit-input="${cssEscape(id)}"]`);
+        const annotation = annotationById(id);
+        if (annotation && input) {
+          annotation.note = input.value.trim();
+          updateAnnotationMarks(annotation);
+          persistAnnotation(annotation);
+        }
+        ui.editingId = null;
+        renderAnnotations();
+        toast("Comentario actualizado.", "ok");
+      }
+    });
+
+    document.getElementById("annotScrim")?.addEventListener("click", closeAnnotationDrawer);
+
+    const selectionToolbar = document.getElementById("selectionToolbar");
+    if (selectionToolbar) {
+      selectionToolbar.addEventListener("mousedown", (event) => {
+        ui.toolbarGuardUntil = Date.now() + 900;
+        event.preventDefault();
+      });
+      selectionToolbar.addEventListener("pointerdown", () => {
+        ui.toolbarGuardUntil = Date.now() + 900;
+      });
+      selectionToolbar.addEventListener("click", (event) => {
+        const colorButton = closestEl(event.target, "[data-annot-color]");
+        if (colorButton) {
+          if (ui.toolbarMode === "annotation" && ui.contextAnnotationId) {
+            const annotation = annotationById(ui.contextAnnotationId);
+            if (annotation) {
+              annotation.color = colorButton.dataset.annotColor;
+              updateAnnotationMarks(annotation);
+              persistAnnotation(annotation);
+              updateColorSelection(annotationColor(annotation));
+            }
+            return;
+          }
+          ui.selectedColor = colorButton.dataset.annotColor;
+          try {
+            localStorage.setItem("tf-highlight-color", ui.selectedColor);
+          } catch (error) {
+            /* Sin preferencia guardada. */
+          }
+          updateColorSelection();
+          return;
+        }
+        const button = closestEl(event.target, "[data-tool-action]");
+        if (!button) return;
+        const action = button.dataset.toolAction;
+        if (action === "highlight") {
+          if (!ui.pendingRange || !ui.pendingBlock) return;
+          createAnnotation(ui.pendingRange, ui.pendingBlock, "", ui.selectedColor);
+          hideToolbar();
+          window.getSelection()?.removeAllRanges();
+          toast(`Fragmento subrayado (${COLOR_LABELS[ui.selectedColor]}).`, "ok");
+        }
+        if (action === "comment") {
+          if (!ui.pendingRange || !ui.pendingBlock) return;
+          const range = ui.pendingRange.cloneRange();
+          const block = ui.pendingBlock;
+          window.getSelection()?.removeAllRanges();
+          openNewComment(range, block);
+        }
+        if (action === "comment-existing") {
+          const annotation = annotationById(ui.contextAnnotationId);
+          const mark = ui.contextAnnotationId
+            ? document.querySelector(`mark[data-annotation-id="${cssEscape(ui.contextAnnotationId)}"]`)
+            : null;
+          if (annotation) openNoteComposer(annotation, mark);
+        }
+        if (action === "delete-existing") {
+          if (ui.contextAnnotationId) deleteAnnotation(ui.contextAnnotationId);
+        }
+      });
+    }
+
+    const commentPopover = document.getElementById("commentPopover");
+    if (commentPopover) {
+      commentPopover.addEventListener("click", handlePopoverClick);
+      commentPopover.addEventListener("keydown", (event) => {
+        if (event.key === "Escape") {
+          event.stopPropagation();
+          closePopover(true);
+          return;
+        }
+        if ((event.ctrlKey || event.metaKey) && event.key === "Enter" && ui.popoverMode !== "view") {
+          event.preventDefault();
+          savePopoverNote();
+        }
+      });
+    }
+
+    document.addEventListener("pointerup", (event) => {
+      if (closestEl(event.target, ".selection-toolbar, .comment-popover, .annot-drawer, .dialog, .board-bar, .board-settings, .focus-bar, mark.annot")) return;
+      if (document.getElementById("commentPopover")?.classList.contains("show")) return;
+      window.setTimeout(checkSelection, event.pointerType === "mouse" ? 10 : 260);
+    });
+
+    document.addEventListener("selectionchange", () => {
+      if (document.getElementById("commentPopover")?.classList.contains("show")) return;
+      if (ui.annotDrawerOpen) return;
+      if (Date.now() < ui.toolbarGuardUntil) return;
+      scheduleSelectionCheck(isCoarsePointer() ? 420 : 320);
+    });
+
+    document.addEventListener("pointerdown", (event) => {
+      if (!closestEl(event.target, ".selection-toolbar") && !closestEl(event.target, ".comment-popover")) {
+        hideToolbar();
+        if (document.getElementById("commentPopover")?.classList.contains("show") && !closestEl(event.target, ".annot-drawer")) {
+          closePopover();
+        }
+      }
+    });
+
+    document.addEventListener("keydown", (event) => {
+      if (event.key !== "Escape") return;
+      if (document.getElementById("searchOverlay") && !document.getElementById("searchOverlay").hidden) return;
+      if (document.getElementById("commentPopover")?.classList.contains("show")) {
+        closePopover(true);
+        return;
+      }
+      if (ui.annotDrawerOpen) {
+        closeAnnotationDrawer();
+        return;
+      }
+      if (document.getElementById("selectionToolbar")?.classList.contains("show")) {
+        hideToolbar();
+        return;
+      }
+      if (document.body.classList.contains("focus-mode") && !document.body.classList.contains("board-mode")) {
+        toggleFocusMode(false);
+      }
+    });
+
+    if (window.visualViewport) {
+      window.visualViewport.addEventListener("resize", refreshPopoverPosition);
+      window.visualViewport.addEventListener("scroll", refreshPopoverPosition);
+    }
+
     const dialog = document.getElementById("conceptDialog");
     dialog?.addEventListener("click", (event) => {
       if (event.target === dialog) closeConcept();
@@ -2071,8 +3308,17 @@
       renderView();
     });
 
-    window.addEventListener("scroll", updateReadingProgress, { passive: true });
-    window.addEventListener("resize", updateReadingProgress, { passive: true });
+    window.addEventListener("scroll", () => {
+      updateReadingProgress();
+      if (document.getElementById("selectionToolbar")?.classList.contains("show") && ui.toolbarMode === "annotation") {
+        hideToolbar();
+      }
+      refreshPopoverPosition();
+    }, { passive: true });
+    window.addEventListener("resize", () => {
+      updateReadingProgress();
+      refreshPopoverPosition();
+    });
 
     const accountBtn = document.getElementById("accountBtn");
     const accountMenu = document.getElementById("accountMenu");
@@ -2116,6 +3362,8 @@
 
   function init() {
     applyTheme();
+    initHighlightColor();
+    initFullscreen();
     renderBanner();
     buildSearchIndex();
     if (!location.hash) {
@@ -2126,6 +3374,16 @@
     updateReadingProgress();
     hydrateRemoteState();
   }
+
+  window.TFApp = {
+    toast,
+    getPageKey: () => pageKey(currentRoute),
+    getTab: () => (currentRoute && currentRoute.mode === "unit" ? currentRoute.tab : null),
+    switchTab: (tab) => {
+      if (!currentRoute || currentRoute.mode !== "unit") return;
+      navigate(`#/${currentRoute.unit.id}/${currentRoute.subunit.id}/${tab}`);
+    }
+  };
 
   init();
 })();

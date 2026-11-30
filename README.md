@@ -14,6 +14,7 @@ Sitio de estudio para **Teoría de la Firma y la Organización Industrial**, des
 - Cada subunidad incluye teoría extensa, fichas de conceptos, práctica, autoevaluación, kit de repaso y fuentes.
 - **Progreso por usuario:** secciones estudiadas, conceptos dominados, mejores resultados de autoevaluación, plan de repaso, respuestas de práctica y prioridades de la Unidad 06.
 - **Comentarios:** botón flotante para enviar sugerencias y una bandeja privada para el administrador.
+- **Herramientas de lectura:** subrayados y comentarios sobre el texto, modo pizarrón para dibujar sobre la teoría, modo concentración y pantalla completa.
 - **Modo claro/oscuro**, buscador global con `Ctrl/Cmd + K` y diseño responsive.
 
 ## Stack
@@ -31,9 +32,13 @@ feedback.html           bandeja privada de comentarios
 storage.js              login y cliente de Supabase
 assets/
   styles.css            design system, modo noche y estado de sincronización
+  study-tools.css       concentración, anotaciones, pantalla completa y ajustes
+  board.css             barra y panel del modo pizarrón
   feedback.css          estilos del botón flotante y de la bandeja
   data.js               contenido de las unidades y subunidades
-  app.js                router, render, progreso, quiz, búsqueda y sincronización
+  annotations.js        almacenamiento local de subrayados y comentarios
+  app.js                router, render, progreso, quiz, búsqueda, anotaciones y sincronización
+  board.js              dibujo a mano sobre la teoría
   feedback.js           botón flotante y formulario de comentarios
   feedback-admin.js     bandeja de comentarios del administrador
   favicon.svg
@@ -71,6 +76,15 @@ La navegación queda en la URL:
 - `#/u5/5a/teoria`, `#/u5/5c/repaso`
 - `#/u6` → mapa de la Unidad 06
 - `#/u6/6a/teoria`, `#/u6/6b/conceptos`, `#/u6/6c/practica`
+
+## Herramientas de lectura
+
+- **Anotaciones:** seleccioná una frase y elegí *Subrayar* o *Comentar*. Hay cuatro colores; al tocar una marca se puede cambiar el color, editar el comentario o eliminarla. El panel *Anotaciones* lista las marcas de la página actual.
+- **Pizarrón:** dibuja a mano sobre la teoría con lápiz, resaltador, goma, colores, grosores, deshacer/rehacer y ajustes de suavizado/presión. En pantallas táctiles, un dedo dibuja con el bloqueo activo y dos dedos desplazan.
+- **Concentración:** oculta la barra superior, las pestañas, el hero, el rail y el pie para dejar solo la lectura. Se sale con el botón flotante o con `Esc`.
+- **Pantalla completa:** usa la pantalla completa nativa del navegador.
+
+Las anotaciones y el pizarrón se guardan en el dispositivo (IndexedDB con respaldo en `localStorage`; el pizarrón por página en `tf-board-v1:<unidad>/<subunidad>/<pestaña>`). No se sincronizan con Supabase.
 
 ## Desarrollo local
 

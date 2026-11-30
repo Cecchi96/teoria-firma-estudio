@@ -16,8 +16,11 @@
 
 - Sitio estático: HTML + CSS + JavaScript, sin framework ni build.
 - `storage.js` reutiliza el login y el cliente Supabase del proyecto Fukuro.
-- `assets/app.js` renderiza el aula, guarda el progreso en `localStorage` y lo sincroniza con Supabase.
+- `assets/app.js` renderiza el aula, guarda el progreso en `localStorage` y lo sincroniza con Supabase. También gestiona subrayados, comentarios, concentración y pantalla completa.
 - `assets/data.js` contiene todo el contenido de las unidades 05 y 06.
+- `assets/annotations.js` guarda subrayados y comentarios en IndexedDB (con respaldo local).
+- `assets/board.js` y `assets/board.css` implementan el modo pizarrón.
+- `assets/study-tools.css` contiene los estilos de concentración, anotaciones y herramientas de lectura.
 - `assets/feedback.js` agrega el botón flotante y el formulario de comentarios.
 - `assets/feedback-admin.js` es la bandeja privada del administrador.
 - `feedback.html` es la página de la bandeja.
@@ -62,8 +65,8 @@
    - que el progreso no se mezcle con el de otra cuenta;
    - que pueda marcar secciones, resolver un quiz y recargar sin perder datos;
    - que pueda enviar un comentario y que no pueda abrir la bandeja.
-3. Evaluar si se incorpora el sistema de anotaciones de Econometría I (subrayados y comentarios sobre el texto). No está implementado en esta versión.
-4. Completar las unidades 01 a 04 si se decide ampliar el aula.
+3. Completar las unidades 01 a 04 si se decide ampliar el aula.
+4. Evaluar si las anotaciones y el pizarrón deben sincronizarse entre dispositivos (hoy quedan en el navegador).
 
 ## Deploy
 
