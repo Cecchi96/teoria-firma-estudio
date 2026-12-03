@@ -2185,6 +2185,22 @@
     `;
   }
 
+  function visibleChromeBottom(rect) {
+    let bottom = 0;
+    [".topbar", ".unit-tabs", ".content-tabs-wrap"].forEach((selector) => {
+      const el = document.querySelector(selector);
+      if (!el) return;
+      const style = window.getComputedStyle(el);
+      if (style.display === "none" || style.visibility === "hidden") return;
+      const bounds = el.getBoundingClientRect();
+      if (bounds.height <= 0 || bounds.bottom <= 0) return;
+      if (bounds.top <= rect.top && bounds.bottom <= rect.top + 2) {
+        bottom = Math.max(bottom, bounds.bottom);
+      }
+    });
+    return bottom + 8;
+  }
+
   function showToolbar(rect) {
     const toolbar = document.getElementById("selectionToolbar");
     if (!toolbar) return;
@@ -2192,27 +2208,44 @@
     const mobile = isCoarsePointer() || window.innerWidth <= 820;
     toolbar.classList.toggle("mobile", mobile);
     toolbar.classList.add("show");
+    toolbar.style.left = "";
     toolbar.style.right = "";
+    toolbar.style.top = "";
     toolbar.style.bottom = "";
-    if (!rect) {
-      toolbar.style.left = "";
-      toolbar.style.top = "";
-      return;
-    }
-    if (mobile) {
-      toolbar.style.left = "10px";
-      toolbar.style.right = "10px";
-      toolbar.style.top = "auto";
-      toolbar.style.bottom = "12px";
-      return;
-    }
-    const width = toolbar.offsetWidth || 290;
+    if (!rect) return;
+
+    const viewport = window.visualViewport;
+    const viewportWidth = viewport ? viewport.width : window.innerWidth;
+    const viewportHeight = viewport ? viewport.height : window.innerHeight;
+    const width = toolbar.offsetWidth || 280;
+    const height = toolbar.offsetHeight || 46;
+    const minTop = visibleChromeBottom(rect);
     let left = rect.left + rect.width / 2 - width / 2;
-    left = Math.max(12, Math.min(window.innerWidth - width - 12, left));
+    left = Math.max(8, Math.min(viewportWidth - width - 8, left));
+
+    if (mobile) {
+      // En móvil, la barra nativa de selección de Chrome/Android vive en el
+      // borde inferior: anclamos la nuestra junto a la selección para que no
+      // tape las opciones de subrayar y comentar.
+      const bottomGuard = viewportHeight - 96;
+      let top = rect.top - height - 12;
+      if (top < minTop) top = rect.bottom + 12;
+      if (top + height > bottomGuard) {
+        top = Math.max(minTop, bottomGuard - height);
+      }
+      top = Math.max(minTop, Math.min(viewportHeight - height - 8, top));
+      toolbar.style.left = `${Math.round(left)}px`;
+      toolbar.style.right = "auto";
+      toolbar.style.top = `${Math.round(top)}px`;
+      toolbar.style.bottom = "auto";
+      return;
+    }
+
     let top = rect.top - 52;
-    if (top < 12) top = rect.bottom + 10;
-    toolbar.style.left = `${left}px`;
-    toolbar.style.top = `${top}px`;
+    if (top < minTop) top = rect.bottom + 10;
+    top = Math.max(minTop, Math.min(window.innerHeight - height - 12, top));
+    toolbar.style.left = `${Math.round(left)}px`;
+    toolbar.style.top = `${Math.round(top)}px`;
   }
 
   function openAnnotationToolbar(annotation, mark, event) {
@@ -2269,8 +2302,6 @@
       hideToolbar();
       return;
     }
-    const active = document.activeElement;
-    if (active && (active.tagName === "TEXTAREA" || active.tagName === "INPUT" || active.isContentEditable)) return;
     ui.toolbarMode = "selection";
     ui.pendingRange = range.cloneRange();
     ui.pendingBlock = block;

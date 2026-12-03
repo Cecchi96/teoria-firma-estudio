@@ -248,6 +248,12 @@ mark.flash { animation: annot-flash 1.55s ease; }
 .selection-toolbar .swatch.swatch-green { background: var(--hl-green); }
 .selection-toolbar .swatch.swatch-blue { background: var(--hl-blue); }
 .selection-toolbar .swatch.swatch-rose { background: var(--hl-rose); }
+.selection-toolbar.mobile {
+  border-radius: 14px;
+  padding: 6px 8px;
+}
+.selection-toolbar.mobile button { padding: 8px 8px; }
+.selection-toolbar.mobile .swatch { width: 22px; height: 22px; }
 .swatch-yellow { background: var(--hl-yellow); }
 .swatch-green { background: var(--hl-green); }
 .swatch-blue { background: var(--hl-blue); }
@@ -268,6 +274,17 @@ mark.flash { animation: annot-flash 1.55s ease; }
   display: none;
 }
 .comment-popover.show { display: block; animation: pop-in 0.18s var(--ease) both; }
+.comment-popover #popBody {
+  max-height: calc(100vh - 54px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.comment-popover.mobile {
+  border-radius: 16px;
+  padding: 16px;
+}
+.comment-popover.mobile #popBody { max-height: calc(100vh - 60px); }
+.comment-popover.mobile .pop-textarea { min-height: 104px; font-size: 16px; }
 @keyframes pop-in {
   from { opacity: 0; transform: translateY(5px) scale(0.99); }
   to { opacity: 1; transform: none; }
@@ -586,17 +603,10 @@ body.is-fullscreen .reading-progress { opacity: 0.65; }
   .focus-bar { right: 10px; bottom: 10px; gap: 0; opacity: 0.62; }
   .focus-bar button { height: 32px; padding: 0 7px; }
   .focus-bar button .focus-label { display: none; }
-  .selection-toolbar.mobile {
-    left: 10px !important;
-    right: 10px;
-    bottom: 10px;
-    top: auto !important;
-    justify-content: center;
-  }
   .comment-popover.mobile {
-    left: 10px !important;
+    left: 10px;
     right: 10px;
-    top: auto !important;
+    top: auto;
     width: auto;
     max-width: none;
   }
